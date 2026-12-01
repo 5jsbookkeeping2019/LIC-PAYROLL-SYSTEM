@@ -2069,7 +2069,31 @@ function runFilterMatch(en, c, filter){
     default: return true;
   }
 }
+// Re-rendering the payroll run table (after Apply Totals, editing a cell, etc.) rebuilds the whole table, which used to
+// jump the screen back to the top. Remember where the person was scrolled — the page itself and the table's own scroll
+// area (up/down AND left/right) — and put it back after the redraw. Opening a different run still starts at the top.
+let _runDetailLastRunId = null;
 function renderRunDetail(){
+  const holder = document.getElementById('runDetail');
+  const sameRun = !!holder && _runDetailLastRunId === currentRunId && !!holder.querySelector('.table-wrap');
+  const saved = { winY: window.scrollY, winX: window.scrollX, content: [] };
+  if(sameRun){
+    ['content','main'].forEach(id=>{ const el = document.getElementById(id); if(el) saved.content.push([el, el.scrollTop, el.scrollLeft]); });
+    const tw = holder.querySelector('.table-wrap'); if(tw){ saved.tw = [tw.scrollTop, tw.scrollLeft]; }
+  }
+  _renderRunDetailImpl();
+  _runDetailLastRunId = currentRunId;
+  if(sameRun){
+    const restore = ()=>{
+      saved.content.forEach(([el,t,l])=>{ el.scrollTop = t; el.scrollLeft = l; });
+      const tw2 = document.querySelector('#runDetail .table-wrap'); if(tw2 && saved.tw){ tw2.scrollTop = saved.tw[0]; tw2.scrollLeft = saved.tw[1]; }
+      window.scrollTo(saved.winX, saved.winY);
+    };
+    restore();
+    requestAnimationFrame(restore); // once more after the browser lays out the new table
+  }
+}
+function _renderRunDetailImpl(){
   const run = state.runs.find(r=>r.id===currentRunId);
   const holder = document.getElementById('runDetail');
   if(!run || !holder) return;
