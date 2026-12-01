@@ -2907,7 +2907,7 @@ function parseAttFlexTime(tok){
 function buildAttDayFromTokens(tokens){
   const times = [], statuses = [], unrecognized = [];
   tokens.forEach(tok=>{
-    if(/^(SAT|SUN|ABSENT|OFF|HOLIDAY|LEAVE|REST\s*DAY)\.?$/i.test(tok)){ statuses.push(tok.toUpperCase()); return; }
+    if(/^(SAT|SUN|ABSENT|OFF|HOLIDAY|LEAVE|REST\s*DAY|RH|SH)\.?$/i.test(tok)){ statuses.push(tok.toUpperCase()); return; }
     const parsed = parseAttFlexTime(tok);
     if(parsed) times.push({...parsed, raw: tok});
     else unrecognized.push(tok);
@@ -2936,13 +2936,56 @@ function buildAttDayFromTokens(tokens){
   const inferredOnes = times.filter(t=>t.inferred);
   if(inferredOnes.length) notes.push(`Assumed ${inferredOnes.map(t=>`'${t.raw}' = ${toHHMM(t)}`).join(', ')} (no AM/PM on file) — please verify.`);
   if(unrecognized.length) notes.push(`Unrecognized punch text: ${unrecognized.join(', ')}`);
+  // "SPECIAL HOLIDAY" / "REGULAR HOLIDAY" labels in the sheet become the RH / SH remark the payroll's holiday pay reads.
+  const holidayCode = statuses.includes('SH') ? 'SH' : (statuses.includes('RH') ? 'RH' : '');
   if(times.length===0){
     // Saturday/Sunday labels aren't flagged — the app already knows which dates are rest days from
     // the date itself, so a bare "SAT"/"SUN" with no punch is expected, not something to review.
-    const meaningful = statuses.filter(s => s!=='SAT' && s!=='SUN');
+    const meaningful = statuses.filter(s => s!=='SAT' && s!=='SUN' && s!=='RH' && s!=='SH');
     if(meaningful.length) notes.push(meaningful.join('/'));
   }
-  return { timeIn, timeOut, lunchOut, lunchIn, note: notes.join(' '), autoFilled:false };
+  return { timeIn, timeOut, lunchOut, lunchIn, note: (holidayCode ? holidayCode + (notes.length ? ' ' : '') : '') + notes.join(' '), holidayCode, autoFilled:false };
+}
+// Turns "SPECIAL HOLIDAY" / "REGULAR HOLIDAY" (even when the label is wrapped over two lines in the cell) into the short
+// codes SH / RH before the cell is split into pieces.
+function attNormalizeHolidayText(cellText){
+  return String(cellText||'')
+    .replace(/SPECIAL(?:\s|\n)+(?:NON[-\s]?WORKING\s+)?HOLIDAY/gi, ' SH ')
+    .replace(/(?:REGULAR|LEGAL)(?:\s|\n)+HOLIDAY/gi, ' RH ');
+}
+// Day = several punch ROWS (row 1 = morning In + Out, row 2 = afternoon In + Out, each cell holding two lines).
+// Time In comes from the first row; Time Out comes from the LAST row that has a punch — the first row's Out (the
+// ~12:00 lunch punch) is used as the day's Time Out ONLY when the second row has no Out at all.
+function buildAttDayFromRows(rowTokens){
+  const flat = []; rowTokens.forEach(r=>r.forEach(t=>flat.push(t)));
+  const base = buildAttDayFromTokens(flat);                       // statuses, notes, holiday code, fallback times
+  const timesByRow = rowTokens.map(r=>r.map(t=>({tok:t, p:parseAttFlexTime(t)})).filter(x=>x.p));
+  const withTimes = timesByRow.filter(r=>r.length);
+  if(withTimes.length < 2) return base;                            // single-row / single-cell day: the normal rules apply
+  // same "bare hour 1-7 after the first punch means PM" inference as the normal rules, in reading order
+  let seen = 0;
+  withTimes.forEach(r=>r.forEach(x=>{ if(seen>0 && !x.p.hadMeridiem && x.p.h>=1 && x.p.h<=7){ x.p.h += 12; x.inferred = true; } seen++; }));
+  const hhmm = x => `${String(x.p.h).padStart(2,'0')}:${String(x.p.mm).padStart(2,'0')}`;
+  const r1 = withTimes[0], r2 = [].concat(...withTimes.slice(1));
+  const notes = [];
+  let timeIn = hhmm(r1[0]), timeOut = '', lunchOut = '', lunchIn = '';
+  if(r2.length >= 2){
+    lunchOut = r1.length >= 2 ? hhmm(r1[r1.length-1]) : '';
+    lunchIn = hhmm(r2[0]);
+    timeOut = hhmm(r2[r2.length-1]);
+  } else {                                                         // second row has just ONE punch
+    const only = r2[0];
+    if(only.p.h >= 15){ timeOut = hhmm(only); lunchOut = r1.length >= 2 ? hhmm(r1[r1.length-1]) : ''; }   // it is the afternoon Out
+    else if(r1.length >= 2){ timeOut = hhmm(r1[r1.length-1]); notes.push(`No afternoon Time Out found (only ${only.tok} on the second row) — used the morning Out ${timeOut}, please verify.`); }
+    else { timeOut = hhmm(only); }
+  }
+  const inferred = [].concat(...withTimes).filter(x=>x.inferred);
+  if(inferred.length) notes.push(`Assumed ${inferred.map(x=>`'${x.tok}' = ${hhmm(x)}`).join(', ')} (no AM/PM on file) — please verify.`);
+  // keep whatever the generic pass said about statuses / unrecognised text, minus its own punch-count remarks
+  const keep = String(base.note||'').split(/(?<=\.)\s+/).filter(n => n && !/punches recorded|Only one punch|Assumed '/.test(n));
+  const code = base.holidayCode || '';
+  const body = keep.filter(n => n !== code).concat(notes).join(' ').trim();
+  return { timeIn, timeOut, lunchOut, lunchIn, note: (code ? code + (body ? ' ' : '') : '') + body, holidayCode: code, autoFilled:false };
 }
 function parseAttendanceWorkbookByUserID(workbook, sheetName, fallbackYear, fallbackMonth){
   const ws = workbook.Sheets[sheetName];
@@ -2979,17 +3022,19 @@ function parseAttendanceWorkbookByUserID(workbook, sheetName, fallbackYear, fall
     for(let r=h.r+2; r<blockEnd; r++) punchRows.push(rows[r]||[]);
     const days = {};
     dayCols.forEach(({col, day})=>{
-      const tokens = [];
+      const rowTokens = [];
       punchRows.forEach(pr=>{
         const cell = pr[col];
         if(cell===undefined || cell===null || cell==='') return;
-        String(cell).split('\n').forEach(piece=>{
-          piece.split(/\s{2,}/).forEach(t=>{ const tt=t.trim(); if(tt) tokens.push(tt); });
+        const toks = [];
+        attNormalizeHolidayText(cell).split('\n').forEach(piece=>{
+          piece.split(/\s{2,}/).forEach(t=>{ const tt=t.trim(); if(tt) toks.push(tt); });
         });
+        if(toks.length) rowTokens.push(toks);
       });
-      if(!tokens.length) return;
+      if(!rowTokens.length) return;
       const date = `${fallbackYear}-${String(fallbackMonth).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
-      days[date] = buildAttDayFromTokens(tokens);
+      days[date] = buildAttDayFromRows(rowTokens);
     });
     blocks.push({ rawName, empNo, days });
   });
@@ -3045,7 +3090,7 @@ function importAttendanceIntoRun(run, blocks){
       if(src.timeIn || src.timeOut) daysWithData++;
       if(src.note && !(holidayAutoAppliesTo(run) && holidayTypeOfDay(day))){   // keep a typed RH/SH holiday mark instead of overwriting it with the import's note
         day.remarks = src.note;
-        if(!src.autoFilled){
+        if(!src.autoFilled && !/^\s*(RH|SH)\s*$/.test(src.note)){
           flaggedNotes.push({ employee: emp.name, date: day.date, note: src.note });
         } else {
           halfDaysApplied.push({ employee: emp.name, date: day.date });
