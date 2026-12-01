@@ -316,6 +316,10 @@ function defaultState(){
     },
     settings: {
       otMultiplier: 1.20,
+      rhOtMultiplier: 2.60,
+      shOtMultiplier: 1.69,
+      rhRestOtMultiplier: 3.38,
+      shRestOtMultiplier: 1.95,
       restDayMultiplier: 1.30,
       philhealth: { mode: "flat", flat: 250, percent: 2.5, min: 0, max: 100000 },
       pagibig: { mode: "flat", flat: 200, percent: 2, cap: 100 },
@@ -989,7 +993,18 @@ function calcEntry(emp, entry, run){
   const regularHours = hoursWorked;
   const basicSalary = regularHours * hr;
   const restDayPay = hr * num(state.settings.restDayMultiplier) * restDayHours;
-  const otPay = otApproved ? hr * num(state.settings.otMultiplier) * otHours : 0;
+  // Overtime on a Regular / Special holiday is paid at a different (higher) rate than ordinary OT (DOLE: the holiday
+  // day's rate x 130% for each OT hour -> RH 200% x 130% = 260%, SH 130% x 130% = 169%). en.otHolidayRH / otHolidaySH are the
+  // part of the (approved) OT hours that fell on an RH / SH day — filled by the Time Sheet's Apply Totals, or typed in.
+  const rhOtMult = num(state.settings.rhOtMultiplier) || 2.60, shOtMult = num(state.settings.shOtMultiplier) || 1.69;
+  const otRHHours = Math.min(otHours, Math.max(0, num(entry.otHolidayRH)));
+  const otSHHours = Math.min(otHours - otRHHours, Math.max(0, num(entry.otHolidaySH)));
+  // Holiday that is ALSO the employee's rest day (Sat/Sun): RH 260% x 130% = 338%, SH 150% x 130% = 195% per OT hour.
+  const rhRestOtMult = num(state.settings.rhRestOtMultiplier) || 3.38, shRestOtMult = num(state.settings.shRestOtMultiplier) || 1.95;
+  const otRHRestHours = Math.min(otHours - otRHHours - otSHHours, Math.max(0, num(entry.otRestRH)));
+  const otSHRestHours = Math.min(otHours - otRHHours - otSHHours - otRHRestHours, Math.max(0, num(entry.otRestSH)));
+  const otOrdinaryHours = Math.max(0, otHours - otRHHours - otSHHours - otRHRestHours - otSHRestHours);
+  const otPay = otApproved ? hr * (num(state.settings.otMultiplier) * otOrdinaryHours + rhOtMult * otRHHours + shOtMult * otSHHours + rhRestOtMult * otRHRestHours + shRestOtMult * otSHRestHours) : 0;
   const holidayPay = rateDay * holidayDays;
 
   const totalEarnings = basicSalary + restDayPay + otPay + holidayPay + commission + logCommission + thirteenthMonth + incentiveLeavePay + mcLeavePay + allowance + adjustment;
@@ -1015,7 +1030,7 @@ function calcEntry(emp, entry, run){
   const totalDeductions = sss + philhealth + pagibig + lateDeduction + undertimeDeduction + loanDeduction + cashAdvanceDeduction + otherDeduction;
   const takeHome = totalEarnings - totalDeductions;
 
-  return { hourlyRate:hr, rateDay, basicSalary, restDayPay, otPay, otApproved, holidayPay, incentiveLeaveDays, incentiveLeavePay, mcLeaveDays, mcLeavePay, allowance, logCommission, totalEarnings,
+  return { hourlyRate:hr, rateDay, basicSalary, restDayPay, otPay, otApproved, otRHHours, otSHHours, otRHRestHours, otSHRestHours, otOrdinaryHours, holidayPay, incentiveLeaveDays, incentiveLeavePay, mcLeaveDays, mcLeavePay, allowance, logCommission, totalEarnings,
     lateDeduction, undertimeDeduction, sss, philhealth, pagibig, loanDeduction, cashAdvanceDeduction, otherDeduction,
     totalDeductions, takeHome };
 }
@@ -2090,11 +2105,12 @@ function renderRunDetail(){
       <td><input type="number" step="1" value="${en.undertimeMinutes||0}" onchange="updEntry('${emp.id}','undertimeMinutes',this.value)" title="Minutes left before Schedule To on a full-day attempt — deducted same as Late, per DOLE's actual-time-not-rendered rule."></td>
       <td>
         <input type="number" step="0.5" value="${en.otHours}" onchange="updEntry('${emp.id}','otHours',this.value)" title="Only the APPROVED (to-be-paid) OT hours go here — this is what actually gets multiplied by the OT rate.">
+        ${(num(en.otHolidayRH)>0 || num(en.otHolidaySH)>0 || num(en.otRestRH)>0 || num(en.otRestSH)>0) ? `<div class="muted" style="font-size:10px;line-height:1.2;" title="Holiday OT is paid at the RH / SH OT rates (Settings)">incl. ${[num(en.otHolidayRH)>0?'RH '+num(en.otHolidayRH)+'h':'', num(en.otHolidaySH)>0?'SH '+num(en.otHolidaySH)+'h':'', num(en.otRestRH)>0?'RH-rest '+num(en.otRestRH)+'h':'', num(en.otRestSH)>0?'SH-rest '+num(en.otRestSH)+'h':''].filter(Boolean).join(' · ')}</div>` : ''}
         <input type="number" step="0.5" value="${en.otHoursLogged||''}" placeholder="Total worked (opt.)" onchange="updEntry('${emp.id}','otHoursLogged',this.value)" style="width:100%;font-size:10px;margin-top:2px;padding:2px 4px;" title="Optional: the TOTAL OT hours actually worked, including any hours with no signed OT Form. This is for your own attendance record only — it is never paid and does not affect Basic Salary or Overtime. Leave blank if it's the same as OT Hours.">
       </td>
       <td><label class="checkline" title="Check only if a signed Overtime Request Summary Form is on file"><input type="checkbox" ${en.otApproved===true?'checked':''} onchange="updEntry('${emp.id}','otApproved',this.checked)"></label></td>
       <td><input type="number" step="0.5" value="${en.restDayHours}" onchange="updEntry('${emp.id}','restDayHours',this.value)"></td>
-      <td><input type="number" step="1" value="${en.holidayDays}" onchange="updEntry('${emp.id}','holidayDays',this.value)"></td>
+      <td><input type="number" step="0.05" value="${en.holidayDays}" onchange="updEntry('${emp.id}','holidayDays',this.value)" title="Holiday premium in days (× Rate/Day). Filled automatically from RH/SH marks in the Time Sheet when you Apply Totals."></td>
       <td><input type="number" step="0.01" value="${en.commission}" onchange="updEntry('${emp.id}','commission',this.value)" title="Manual/ad hoc commission typed directly into this run"></td>
       <td class="num" title="From LIC/Production Commission Log entries linked to this Pay Period — manage the link from the Commissions tab.">${peso(c.logCommission)}</td>
       <td><input type="number" step="0.01" value="${en.thirteenthMonth}" onchange="updEntry('${emp.id}','thirteenthMonth',this.value)"></td>
@@ -2396,7 +2412,7 @@ function renderTimesheetModal(empId){
       <td class="num" title="Left before Schedule To on a full-day attempt — deducted separately, same as Late, per DOLE's actual-time-not-rendered rule.">${isRestDay ? '—' : undertimeMinutes.toFixed(0)}</td>
       <td class="num" title="${lateMinutes>0 ? 'Voided — he was late this day' : ''}">${isRestDay ? '—' : otHours.toFixed(2)}</td>
       <td class="num" title="${isRestDay ? 'Saturday/Sunday work — counted as Rest Day, not regular hours' : ''}">${isRestDay ? hoursWorked.toFixed(2) : '—'}</td>
-      <td><input type="text" data-idx="${idx}" data-field="remarks" value="${esc(day.remarks)}" placeholder="e.g. Rest Day" title="Type exactly LWP to auto-log this day as 1 used Incentive Leave day. Type exactly MCW to log it as 1 day of Magna Carta of Women special leave instead (separate 60-day tracker, not counted against Incentive Leave)." onchange="updTimesheetDay('${empId}',${idx},'remarks',this.value)"></td>
+      <td><input type="text" data-idx="${idx}" data-field="remarks" value="${esc(day.remarks)}" placeholder="e.g. Rest Day" title="Type exactly LWP to auto-log this day as 1 used Incentive Leave day. Type RH (regular holiday) or SH (special holiday) to have the holiday pay computed automatically when you Apply Totals (RH with no time in/out is paid 1 day only if present on the last work day before it). OT rendered on an RH/SH day is paid at the higher holiday OT rate (Settings). Type exactly MCW to log it as 1 day of Magna Carta of Women special leave instead (separate 60-day tracker, not counted against Incentive Leave)." onchange="updTimesheetDay('${empId}',${idx},'remarks',this.value)"></td>
       <td style="text-align:center;"><input type="checkbox" data-idx="${idx}" data-field="isProduction" ${day.isProduction ? 'checked' : ''} title="Check only for a day this person actually worked in the Production Department (e.g. Alfie helping out that day)." onchange="updTimesheetDay('${empId}',${idx},'isProduction',this.checked)"></td>
     </tr>`;
   }).join('');
@@ -2560,6 +2576,100 @@ function updTimesheetSched(empId, field, value){
   markDirty();
   rerenderTimesheetPreservingFocus(empId);
 }
+// ---- Holidays from the Time Sheet: type RH (regular holiday) or SH (special holiday) in a day's Remarks ----
+// The payroll entry's "Holiday Days" is the HOLIDAY PREMIUM in days (paid at Rate/Day each, on top of the hours
+// already counted in Basic Salary / Rest Day Pay), so the totals come out to the DOLE rates:
+//   RH, no punches ................ 1 day pay (100%) — ONLY if present on the last regular work day before the
+//                                   holiday (rest days / other holidays are skipped; paid leave LWP/MCW counts as present),
+//                                   otherwise no work, no pay      -> premium 1.0 or 0
+//   RH, worked (any weekday) ...... 200% (basic 100% + 100%)    -> premium 1.0 (also covers the unworked part of a half day)
+//   RH worked on a rest day ....... 260% (rest-day 130% + 130%) -> premium 1.3 x (hours/8)
+//   SH, no punches ................ no work, no pay             -> premium 0
+//   SH, worked (weekday) .......... 130% (basic 100% + 30%)     -> premium 0.3 x (hours/8)
+//   SH worked on a rest day ....... 150% (rest-day 130% + 20%)  -> premium 0.2 x (hours/8)
+// The automatic RH/SH holiday computation (and holiday OT rate) only applies to pay periods starting on/after this date,
+// so runs already processed before it are never recomputed — even if someone clicks Apply Totals / re-imports on them.
+const HOLIDAY_AUTO_FROM = '2026-11-01';
+function holidayAutoAppliesTo(run){
+  return !!(run && run.periodStart && String(run.periodStart).slice(0,10) >= HOLIDAY_AUTO_FROM);
+}
+function holidayTypeOfDay(day){
+  const m = /^\s*(RH|SH)(?![A-Za-z])/i.exec(String((day && day.remarks) || ''));
+  return m ? m[1].toUpperCase() : null;
+}
+function holidayPrevDateStr(dateStr){
+  const d = new Date(String(dateStr).slice(0,10) + 'T00:00:00Z'); if(isNaN(d)) return null;
+  d.setUTCDate(d.getUTCDate()-1); return d.toISOString().slice(0,10);
+}
+// Was the employee present on the last regular work day before a regular holiday? (DOLE condition for the
+// unworked RH day pay.) Returns { ok, date, unverified }.
+function wasPresentBeforeHoliday(en, holidayDate, schedFromMin, schedToMin){
+  const byDate = {}; en.timesheet.forEach(d=>{ byDate[String(d.date).slice(0,10)] = d; });
+  let cur = holidayPrevDateStr(holidayDate);
+  for(let i=0; i<10 && cur; i++, cur = holidayPrevDateStr(cur)){
+    const d = byDate[cur];
+    if(!d) return { ok:true, date:cur, unverified:true };            // before this pay period / no row: can't check -> don't deny
+    if(isRestDayDate(cur)) continue;                                  // Sat/Sun rest day: look further back
+    const ds = resolveDaySchedule(d, schedFromMin, schedToMin, en);
+    const r = computeDayHours(d, ds.fromMin, ds.toMin, ds.isOverride);
+    if(r.hoursWorked > 0) return { ok:true, date:cur };               // reported for work (even half day / late)
+    if(/^\s*(LWP|MCW)\b/i.test(String(d.remarks||''))) return { ok:true, date:cur }; // paid leave counts as present
+    if(holidayTypeOfDay(d)) continue;                                 // another holiday: look further back
+    return { ok:false, date:cur };                                    // absent without pay on the last work day
+  }
+  return { ok:true, date:cur, unverified:true };
+}
+function computeHolidayDaysFromTimesheet(en){
+  const out = { days:0, any:false, list:[], incomplete:[], denied:[], unverified:[], otRH:0, otSH:0, otRestRH:0, otRestSH:0, restRemoved:0 };
+  if(!en || !Array.isArray(en.timesheet)) return out;
+  const schedFromMin = timeToMinutes(en.schedFrom), schedToMin = timeToMinutes(en.schedTo);
+  en.timesheet.forEach(day=>{
+    const type = holidayTypeOfDay(day); if(!type) return;
+    const ds = resolveDaySchedule(day, schedFromMin, schedToMin, en);
+    const r = computeDayHours(day, ds.fromMin, ds.toMin, ds.isOverride);
+    const worked = r.hoursWorked > 0;
+    const frac = Math.min(1, r.hoursWorked / 8);
+    let d;
+    if(type === 'RH'){
+      if(worked) d = r.isRestDay ? 1.3*frac : 1;
+      else {
+        const pre = wasPresentBeforeHoliday(en, day.date, schedFromMin, schedToMin);
+        if(pre.ok){ d = 1; if(pre.unverified) out.unverified.push(day.date); }
+        else { d = 0; out.denied.push({ date: day.date, before: pre.date }); }
+      }
+    } else d = worked ? (r.isRestDay ? 0.2*frac : 0.3*frac) : 0;
+    d = Math.round(d*100)/100;
+    out.any = true; out.days += d;
+    out.list.push({ date: day.date, type, days: d, worked, restDay: r.isRestDay });
+    if(!r.isRestDay && r.otMinutes > 0){ if(type==='RH') out.otRH += r.otMinutes/60; else out.otSH += r.otMinutes/60; }
+    if(r.isRestDay && r.hoursWorked > 8){
+      // Holiday on a rest day: the first 8 hours get the rest-day + holiday premium; hours beyond 8 are overtime, paid at the
+      // holiday-on-rest-day OT rate (same rules as ordinary OT: nothing under 1 full hour, then rounded to the nearest 30 min).
+      const excess = r.hoursWorked - 8;
+      const otH = excess >= 1 ? Math.round(excess*2)/2 : 0;
+      out.restRemoved += excess;
+      if(type==='RH') out.otRestRH += otH; else out.otRestSH += otH;
+    }
+    if(!!day.timeIn !== !!day.timeOut) out.incomplete.push(day.date);
+  });
+  out.days = Math.round(out.days*100)/100;
+  ['otRH','otSH','otRestRH','otRestSH','restRemoved'].forEach(k=>{ out[k] = Math.round(out[k]*100)/100; });
+  return out;
+}
+// Writes the holiday result into the entry. Only touches "Holiday Days" when the Time Sheet has RH/SH marks (or
+// previously had them and they were removed) — a Holiday Days figure typed in by hand with no RH/SH marks is left alone.
+function applyHolidayFromTimesheet(en, run){
+  if(!holidayAutoAppliesTo(run)) return { days:0, any:false, list:[], incomplete:[], denied:[], unverified:[], otRH:0, otSH:0, otRestRH:0, otRestSH:0, restRemoved:0, skipped:true };
+  const hol = computeHolidayDaysFromTimesheet(en);
+  if(hol.any){
+    en.holidayDays = hol.days; en.holidayFromTs = true; en.otHolidayRH = hol.otRH; en.otHolidaySH = hol.otSH; en.otRestRH = hol.otRestRH; en.otRestSH = hol.otRestSH;
+    // Callers have JUST rebuilt hoursWorked/restDayHours/otHours from the whole timesheet, so move the rest-day-holiday
+    // hours beyond 8 out of Rest Day Hrs and into OT Hours here (idempotent — recomputed from scratch every Apply Totals).
+    en.restDayHours = Math.max(0, Math.round((num(en.restDayHours) - hol.restRemoved)*100)/100);
+    en.otHours = Math.round((num(en.otHours) + hol.otRestRH + hol.otRestSH)*100)/100;
+  } else if(en.holidayFromTs){ en.holidayDays = 0; en.holidayFromTs = false; en.otHolidayRH = 0; en.otHolidaySH = 0; en.otRestRH = 0; en.otRestSH = 0; }
+  return hol;
+}
 function applyTimesheetToEntry(empId){
   const run = state.runs.find(r=>r.id===currentRunId);
   const en = run && run.entries.find(e=>e.employeeId===empId);
@@ -2577,10 +2687,13 @@ function applyTimesheetToEntry(empId){
   en.undertimeMinutes = Math.round(totalUndertime);
   en.otHours = Math.round(totalOt*100)/100;
   en.restDayHours = Math.round(totalRestDay*100)/100;
+  const hol = applyHolidayFromTimesheet(en, run);
   markDirty();
   closeModal();
   renderRunDetail();
-  toast("Time sheet totals applied to payroll entry");
+  if(hol.denied.length) toast("Time sheet applied. No Regular Holiday pay for " + hol.denied.map(x=>x.date+" (absent "+x.before+")").join(", ") + " — must be present on the last work day before the holiday.");
+  else if(hol.unverified.length) toast("Time sheet applied. RH " + hol.unverified.join(", ") + ": the work day before is outside this period, so presence was not checked.");
+  else toast("Time sheet totals applied to payroll entry");
 }
 
 /* ===================== ATTENDANCE IMPORT (Excel biometric export) ===================== */
@@ -2858,7 +2971,7 @@ function importAttendanceIntoRun(run, blocks){
       if(src.lunchOut) day.lunchOut = src.lunchOut;
       if(src.lunchIn) day.lunchIn = src.lunchIn;
       if(src.timeIn || src.timeOut) daysWithData++;
-      if(src.note){
+      if(src.note && !(holidayAutoAppliesTo(run) && holidayTypeOfDay(day))){   // keep a typed RH/SH holiday mark instead of overwriting it with the import's note
         day.remarks = src.note;
         if(!src.autoFilled){
           flaggedNotes.push({ employee: emp.name, date: day.date, note: src.note });
@@ -2881,6 +2994,7 @@ function importAttendanceIntoRun(run, blocks){
     en.undertimeMinutes = Math.round(totalUndertime);
     en.otHours = Math.round(totalOt*100)/100;
     en.restDayHours = Math.round(totalRestDay*100)/100;
+    applyHolidayFromTimesheet(en, run);
     matched.push({ name: emp.name, days: daysWithData, hours: en.hoursWorked, late: en.lateMinutes, undertime: en.undertimeMinutes, ot: en.otHours, restDay: en.restDayHours });
   });
   markDirty();
@@ -2963,9 +3077,13 @@ function renderEntryEditModal(empId){
       <div class="field"><label>Undertime (min)</label><input type="number" step="1" value="${en.undertimeMinutes||0}" onchange="updEntryModalField('${empId}','undertimeMinutes',this.value)" title="Minutes left before Schedule To on a full-day attempt"></div>
       <div class="field"><label>Rest Day Hrs</label><input type="number" step="0.5" value="${en.restDayHours}" onchange="updEntryModalField('${empId}','restDayHours',this.value)"></div>
       <div class="field"><label>OT Hours (approved/payable)</label><input type="number" step="0.5" value="${en.otHours}" onchange="updEntryModalField('${empId}','otHours',this.value)" title="Only the APPROVED (to-be-paid) OT hours go here."></div>
+      <div class="field"><label>…of which on Regular Holiday (RH)</label><input type="number" step="0.5" value="${en.otHolidayRH||0}" onchange="updEntryModalField('${empId}','otHolidayRH',this.value)" title="Part of the OT hours above that was rendered on a Regular Holiday — paid at the RH OT rate (Settings). Filled automatically from RH marks in the Time Sheet."></div>
+      <div class="field"><label>…of which on Special Holiday (SH)</label><input type="number" step="0.5" value="${en.otHolidaySH||0}" onchange="updEntryModalField('${empId}','otHolidaySH',this.value)" title="Part of the OT hours above that was rendered on a Special Holiday — paid at the SH OT rate (Settings)."></div>
+      <div class="field"><label>…of which on RH that is a Rest Day</label><input type="number" step="0.5" value="${en.otRestRH||0}" onchange="updEntryModalField('${empId}','otRestRH',this.value)" title="Hours beyond 8 worked on a Regular Holiday that falls on a Sat/Sun — paid at the RH-on-rest-day OT rate (Settings)."></div>
+      <div class="field"><label>…of which on SH that is a Rest Day</label><input type="number" step="0.5" value="${en.otRestSH||0}" onchange="updEntryModalField('${empId}','otRestSH',this.value)" title="Hours beyond 8 worked on a Special Holiday that falls on a Sat/Sun — paid at the SH-on-rest-day OT rate (Settings)."></div>
       <div class="field"><label>OT Hours Logged (total worked, opt.)</label><input type="number" step="0.5" value="${en.otHoursLogged||''}" onchange="updEntryModalField('${empId}','otHoursLogged',this.value)" title="For your own attendance record only — never paid, does not affect pay."></div>
       <div class="field"><label>&nbsp;</label><label class="checkline" style="margin-top:8px;"><input type="checkbox" ${en.otApproved===true?'checked':''} onchange="updEntryModalField('${empId}','otApproved',this.checked)"> OT Form on file (approved)</label></div>
-      <div class="field"><label>Holiday Days</label><input type="number" step="1" value="${en.holidayDays}" onchange="updEntryModalField('${empId}','holidayDays',this.value)"></div>
+      <div class="field"><label>Holiday Days</label><input type="number" step="0.05" value="${en.holidayDays}" onchange="updEntryModalField('${empId}','holidayDays',this.value)"></div>
       <div class="field"><label>Commission (manual)</label><input type="number" step="0.01" value="${en.commission}" onchange="updEntryModalField('${empId}','commission',this.value)"></div>
       <div class="field"><label>Log Commission (LIC/Prod, linked)</label><input value="${peso(c.logCommission)}" disabled title="Manage the link from the Commissions tab"></div>
       <div class="field"><label>13th Month</label><input type="number" step="0.01" value="${en.thirteenthMonth}" onchange="updEntryModalField('${empId}','thirteenthMonth',this.value)"></div>
@@ -3436,7 +3554,7 @@ function payslipHtml(emp, en, run){
       <table style="width:100%;">
       <tr><td>Basic Salary</td><td class="num">${peso(c.basicSalary)}</td></tr>
       ${c.restDayPay ? `<tr><td>Rest Day Pay</td><td class="num">${peso(c.restDayPay)}</td></tr>`:''}
-      ${c.otApproved && c.otPay ? `<tr><td>Overtime</td><td class="num">${peso(c.otPay)}</td></tr>`:''}
+      ${c.otApproved && c.otPay ? `<tr><td>Overtime${(c.otRHHours>0||c.otSHHours>0||c.otRHRestHours>0||c.otSHRestHours>0) ? `<br><span class="muted" style="font-size:10.5px;">${[c.otOrdinaryHours>0?`Regular ${c.otOrdinaryHours}h`:'', c.otRHHours>0?`Regular Holiday ${c.otRHHours}h`:'', c.otSHHours>0?`Special Holiday ${c.otSHHours}h`:'', c.otRHRestHours>0?`Regular Holiday (rest day) ${c.otRHRestHours}h`:'', c.otSHRestHours>0?`Special Holiday (rest day) ${c.otSHRestHours}h`:''].filter(Boolean).join(' · ')}</span>`:''}</td><td class="num">${peso(c.otPay)}</td></tr>`:''}
       <tr><td>Holiday Pay</td><td class="num">${peso(c.holidayPay)}</td></tr>
       ${num(en.commission) ? `<tr><td>Commission</td><td class="num">${peso(en.commission)}</td></tr>` : ''}
       ${c.logCommission ? `<tr><td>LIC/Production Commission</td><td class="num">${peso(c.logCommission)}</td></tr>` : ''}
@@ -5174,7 +5292,34 @@ function renderSettings(root){
       <div class="section-body">
         <div class="form-grid">
           <div class="field"><label>Overtime multiplier (e.g. 1.20 = 120%)</label><input id="st_ot" type="number" step="0.01" value="${s.otMultiplier}"></div>
+          <div class="field"><label>Regular Holiday (RH) OT multiplier (2.60 = 200% x 130%)</label><input id="st_rhot" type="number" step="0.01" value="${num(s.rhOtMultiplier)||2.60}"></div>
+          <div class="field"><label>Special Holiday (SH) OT multiplier (1.69 = 130% x 130%)</label><input id="st_shot" type="number" step="0.01" value="${num(s.shOtMultiplier)||1.69}"></div>
+          <div class="field"><label>RH that is also a Rest Day — OT multiplier (3.38 = 260% x 130%)</label><input id="st_rhrestot" type="number" step="0.01" value="${num(s.rhRestOtMultiplier)||3.38}"></div>
+          <div class="field"><label>SH that is also a Rest Day — OT multiplier (1.95 = 150% x 130%)</label><input id="st_shrestot" type="number" step="0.01" value="${num(s.shRestOtMultiplier)||1.95}"></div>
           <div class="field"><label>Rest day multiplier (e.g. 1.30 = 130%)</label><input id="st_rest" type="number" step="0.01" value="${s.restDayMultiplier}"></div>
+        </div>
+        <div class="hr" style="margin:14px 0;border-top:1px solid var(--line);"></div>
+        <b style="font-size:12.5px;">Holiday Pay Rules (RH / SH) — automatic from the Time Sheet</b>
+        <div class="helpbox" style="margin-top:8px;">
+          In a day's <b>Remarks</b> in the Time Sheet, type <b>RH</b> (Regular Holiday) or <b>SH</b> (Special Holiday), then click <b>Apply Totals</b> — Holiday Days and holiday OT are filled in automatically.
+          Applies to pay periods starting <b>${fmtDate(HOLIDAY_AUTO_FROM)}</b> onward; earlier runs are never recomputed.
+          <div style="overflow-x:auto;margin-top:8px;"><table style="width:100%;font-size:12px;border-collapse:collapse;">
+            <thead><tr style="text-align:left;border-bottom:1px solid var(--line);"><th style="padding:4px 6px;">Situation</th><th style="padding:4px 6px;">Total pay for the day</th></tr></thead>
+            <tbody>
+              <tr><td style="padding:4px 6px;"><b>RH</b> — no time in/out</td><td style="padding:4px 6px;">100% (1 day pay) <i>only if present on the last regular work day before the holiday</i> (e.g. Nov 27 for Nov 30); otherwise no pay. Rest days and other holidays are skipped; paid leave (LWP / MCW) counts as present.</td></tr>
+              <tr><td style="padding:4px 6px;"><b>RH</b> — worked</td><td style="padding:4px 6px;">200% (paid even if absent the day before)</td></tr>
+              <tr><td style="padding:4px 6px;"><b>RH</b> — worked on a rest day (Sat/Sun)</td><td style="padding:4px 6px;">260%</td></tr>
+              <tr><td style="padding:4px 6px;"><b>SH</b> — no time in/out</td><td style="padding:4px 6px;">No work, no pay</td></tr>
+              <tr><td style="padding:4px 6px;"><b>SH</b> — worked</td><td style="padding:4px 6px;">130%</td></tr>
+              <tr><td style="padding:4px 6px;"><b>SH</b> — worked on a rest day (Sat/Sun)</td><td style="padding:4px 6px;">150%</td></tr>
+              <tr><td style="padding:4px 6px;">OT on an <b>RH</b> day</td><td style="padding:4px 6px;">Hourly rate × ${num(s.rhOtMultiplier)||2.60} per OT hour (set above)</td></tr>
+              <tr><td style="padding:4px 6px;">OT on an <b>RH</b> that is also a rest day</td><td style="padding:4px 6px;">Hourly rate × ${num(s.rhRestOtMultiplier)||3.38} per OT hour (hours beyond 8 worked that day)</td></tr>
+              <tr><td style="padding:4px 6px;">OT on an <b>SH</b> that is also a rest day</td><td style="padding:4px 6px;">Hourly rate × ${num(s.shRestOtMultiplier)||1.95} per OT hour (hours beyond 8 worked that day)</td></tr>
+              <tr><td style="padding:4px 6px;">OT on an <b>SH</b> day</td><td style="padding:4px 6px;">Hourly rate × ${num(s.shOtMultiplier)||1.69} per OT hour (set above)</td></tr>
+              <tr><td style="padding:4px 6px;">OT on an ordinary day</td><td style="padding:4px 6px;">Hourly rate × ${s.otMultiplier} per OT hour (set above)</td></tr>
+            </tbody>
+          </table></div>
+          <div class="muted" style="margin-top:6px;font-size:11.5px;">Half days are prorated (hours ÷ 8) for the holiday premium. OT is paid only when "OT Form on file" is checked. On a holiday that falls on a Sat/Sun, the first 8 hours get the rest-day + holiday rate and anything beyond 8 hours is OT (needs at least 1 full hour, rounded to 30 min). If a run has no RH/SH marks, a Holiday Days figure typed by hand is left alone.</div>
         </div>
         <div class="hr" style="margin:14px 0;border-top:1px solid var(--line);"></div>
         <b style="font-size:12.5px;">PhilHealth</b>
@@ -5247,6 +5392,10 @@ function saveCompanyInfo(){
 }
 function savePayRules(){
   state.settings.otMultiplier = num(document.getElementById('st_ot').value);
+  state.settings.rhOtMultiplier = num(document.getElementById('st_rhot').value) || 2.60;
+  state.settings.shOtMultiplier = num(document.getElementById('st_shot').value) || 1.69;
+  state.settings.rhRestOtMultiplier = num(document.getElementById('st_rhrestot').value) || 3.38;
+  state.settings.shRestOtMultiplier = num(document.getElementById('st_shrestot').value) || 1.95;
   state.settings.restDayMultiplier = num(document.getElementById('st_rest').value);
   state.settings.philhealth = { mode: document.getElementById('ph_mode').value, flat: num(document.getElementById('ph_flat').value), percent: num(document.getElementById('ph_percent').value), min:0, max:1000000 };
   state.settings.pagibig = { mode: document.getElementById('pg_mode').value, flat: num(document.getElementById('pg_flat').value), percent: num(document.getElementById('pg_percent').value), cap: 200 };
