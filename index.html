@@ -2479,26 +2479,74 @@ function renderTimesheetModal(empId){
 // (nawawawala). This wrapper remembers where you were (scroll position + which exact cell/field
 // had focus) before re-rendering, then restores both right after, so editing one field doesn't
 // throw you back to the top of the table or knock you out of the input.
-function rerenderTimesheetPreservingFocus(empId){
+// Time Sheet pop-up: every cell edit redraws the whole table. Without care that threw the person back to the top AND
+// back to the left edge (so after typing a Remark they had to scroll sideways again to reach the Remarks column for the
+// next row). Now the table's scroll (up/down + left/right), the pop-up's own scroll and the page scroll are all put back,
+// and pressing Enter in a cell moves straight to the SAME column on the NEXT day's row — like a spreadsheet.
+let tsNextFocus = null; // set by the Enter key handler: where focus should land after the redraw
+function tsSnapshotScroll(){
+  const overlay = document.getElementById('overlay');
   const modalBody = document.querySelector('#modalBox .modal-body');
   const tableWrap = modalBody ? modalBody.querySelector('.table-wrap') : null;
-  const scrollTop = tableWrap ? tableWrap.scrollTop : 0;
+  return {
+    overlay: overlay ? [overlay.scrollTop, overlay.scrollLeft] : null,
+    body: modalBody ? [modalBody.scrollTop, modalBody.scrollLeft] : null,
+    wrap: tableWrap ? [tableWrap.scrollTop, tableWrap.scrollLeft] : null,
+    win: [window.scrollX, window.scrollY]
+  };
+}
+function tsRestoreScroll(sn){
+  if(!sn) return;
+  const overlay = document.getElementById('overlay');
+  const modalBody = document.querySelector('#modalBox .modal-body');
+  const tableWrap = modalBody ? modalBody.querySelector('.table-wrap') : null;
+  if(overlay && sn.overlay){ overlay.scrollTop = sn.overlay[0]; overlay.scrollLeft = sn.overlay[1]; }
+  if(modalBody && sn.body){ modalBody.scrollTop = sn.body[0]; modalBody.scrollLeft = sn.body[1]; }
+  if(tableWrap && sn.wrap){ tableWrap.scrollTop = sn.wrap[0]; tableWrap.scrollLeft = sn.wrap[1]; }
+  window.scrollTo(sn.win[0], sn.win[1]);
+}
+function rerenderTimesheetPreservingFocus(empId){
+  const modalBody = document.querySelector('#modalBox .modal-body');
+  const snap = tsSnapshotScroll();
   const active = document.activeElement;
   let focusInfo = null;
   if(active && modalBody && modalBody.contains(active) && active.dataset && active.dataset.field){
     focusInfo = { idx: active.dataset.idx, field: active.dataset.field };
   }
+  const next = tsNextFocus; tsNextFocus = null;
+  if(next) focusInfo = next;
   renderTimesheetModal(empId);
-  const newTableWrap = document.querySelector('#modalBox .modal-body .table-wrap');
-  if(newTableWrap) newTableWrap.scrollTop = scrollTop;
+  tsRestoreScroll(snap);
   if(focusInfo){
     const sel = (focusInfo.idx!==undefined && focusInfo.idx!==null && focusInfo.idx!=='')
       ? `[data-idx="${focusInfo.idx}"][data-field="${focusInfo.field}"]`
       : `[data-field="${focusInfo.field}"]`;
-    const newEl = document.querySelector(sel);
-    if(newEl) newEl.focus();
+    const newEl = document.querySelector('#modalBox ' + sel);
+    if(newEl){
+      newEl.focus({preventScroll:true});
+      if(next && newEl.scrollIntoView) newEl.scrollIntoView({block:'nearest', inline:'nearest'});
+      if(newEl.select && newEl.type==='text') { try{ newEl.select(); }catch(e){} }
+    }
   }
+  tsRestoreScroll(next ? null : snap);
+  requestAnimationFrame(()=>{ if(!next) tsRestoreScroll(snap); });
 }
+// Enter in a Time Sheet cell -> go to the same column, next row (commits the typed value first).
+document.addEventListener('keydown', function(ev){
+  if(ev.key !== 'Enter') return;
+  const el = ev.target;
+  if(!el || !el.dataset || !el.dataset.field || el.dataset.idx === undefined || !el.closest || !el.closest('#modalBox .ts-table')) return;
+  const nextIdx = String(parseInt(el.dataset.idx,10) + 1);
+  const target = document.querySelector(`#modalBox [data-idx="${nextIdx}"][data-field="${el.dataset.field}"]`);
+  if(!target) return;
+  ev.preventDefault();
+  if(el.type === 'checkbox') return;
+  tsNextFocus = { idx: nextIdx, field: el.dataset.field };
+  // typed value changed -> fire its change handler (it redraws and then lands on the next row);
+  // unchanged -> nothing to redraw, just move over.
+  if(el.value !== el.defaultValue){ el.blur(); }   // blur triggers 'change' -> updTimesheetDay -> rerender
+  else { tsNextFocus = null; target.focus(); if(target.select && target.type==='text'){ try{ target.select(); }catch(e){} } }
+});
 function updTimesheetDay(empId, idx, field, value){
   const run = state.runs.find(r=>r.id===currentRunId);
   const en = run && run.entries.find(e=>e.employeeId===empId);
