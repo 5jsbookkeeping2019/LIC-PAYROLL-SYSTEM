@@ -4557,7 +4557,9 @@ function getThirteenthPlan(){
   const p = state.settings.thirteenthPlan || {};
   const year = Number(p.year) || new Date().getFullYear();
   const n = Math.round(num(p.installments)) || 4;
-  return { year, firstPayDate: p.firstPayDate || `${year}-10-19`, installments: Math.min(Math.max(n,1),12), batches: p.batches || {} };
+  // balanceDate: the payday on which the REMAINING balance of earlier batches (and anyone not in a batch) is paid. Blank = the
+  // final payday. manualPaid: 13th Month already given to someone outside the payroll runs (e.g. sent by GCash/bank), per employee.
+  return { year, firstPayDate: p.firstPayDate || `${year}-10-19`, installments: Math.min(Math.max(n,1),12), batches: p.batches || {}, balanceDate: p.balanceDate || '', manualPaid: p.manualPaid || {} };
 }
 function thirteenthSchedule(plan){
   const out = []; let d = plan.firstPayDate;
@@ -4592,7 +4594,7 @@ function computeThirteenthRows(year, beforePayDate){
   sortByName(state.employees).forEach(emp=>{
     if(isThirteenthExempt(emp)) return;
     const perMonth = {}; months.forEach(m=>perMonth[m.key]=0);
-    let given = 0;
+    let givenRuns = 0; const byPayday = {};
     state.runs.forEach(r=>{
       const en = r.entries.find(e=>e.employeeId===emp.id); if(!en) return;
       const k = String(r.periodStart||'').slice(0,7);
@@ -4600,12 +4602,17 @@ function computeThirteenthRows(year, beforePayDate){
       const beforeStart = emp.thirteenthStart && String(r.periodStart||'') < emp.thirteenthStart;
       if(keys.has(k) && !beforeStart) perMonth[k] += calcEntry(emp, en, r).basicSalary;
       const pd = String(r.payDate||'');
-      if(pd >= `${year}-09-01` && pd <= `${year}-12-31` && (!beforePayDate || pd < beforePayDate)) given += num(en.thirteenthMonth);
+      if(pd >= `${year}-09-01` && pd <= `${year}-12-31` && num(en.thirteenthMonth) > 0){
+        byPayday[pd] = (byPayday[pd]||0) + num(en.thirteenthMonth);
+        if(!beforePayDate || pd < beforePayDate) givenRuns += num(en.thirteenthMonth);
+      }
     });
+    const manual = num(((state.settings.thirteenthPlan||{}).manualPaid||{})[emp.id]);
+    const given = givenRuns + manual;
     const total = months.reduce((a,m)=>a+perMonth[m.key],0);
     if(total <= 0 && given <= 0) return;
     const thirteenth = total/12;
-    rows.push({ empId: emp.id, emp, perMonth, total, thirteenth, given, balance: Math.round((thirteenth - given)*100)/100 + 0 });
+    rows.push({ empId: emp.id, emp, perMonth, total, thirteenth, given, givenRuns, manual, byPayday, balance: Math.round((thirteenth - given)*100)/100 + 0 });
   });
   return rows;
 }
@@ -4615,15 +4622,24 @@ function apply13thMonthToRun(runId){
   const idx = sched.indexOf(run.payDate);
   if(idx < 0){ alert("This run's Pay Date isn't one of the 13th Month payout paydays. Check Reports → 13th Month for the schedule."); return; }
   const isFinal = idx === sched.length-1;
+  const isBalanceDay = (plan.balanceDate || sched[sched.length-1]) === run.payDate;
   const batch = plan.batches || {};
   const byEmp = {}; computeThirteenthRows(plan.year, run.payDate).forEach(r=>byEmp[r.empId]=r);
   // Each employee is paid on just ONE payday (their batch). Whatever the basic salary to date didn't
   // yet cover (the not-yet-processed Oct/Nov cutoffs) is paid as a balance on the final payday, which
   // covers everyone, so it also catches anyone never put in a batch.
-  const targets = run.entries.filter(en => isFinal || batch[en.employeeId] === run.payDate);
+  // On the "balance" payday (set in Reports → 13th Month) the remaining balance of everyone paid on an EARLIER batch, plus anyone
+  // not in a batch, is paid too — but never someone whose own batch is a LATER payday (e.g. a request to receive it on Dec 19).
+  const targets = run.entries.filter(en => {
+    const b = batch[en.employeeId];
+    if(b === run.payDate) return true;
+    if(isFinal) return true;
+    if(isBalanceDay) return !b || b < run.payDate;
+    return false;
+  });
   if(!targets.length){ alert("Nobody is assigned to this payday's batch. Assign employees under Reports → 13th Month (Batch column), or use Auto-Assign Batches."); return; }
   const hasExisting = targets.some(en=>num(en.thirteenthMonth)>0);
-  if(!confirm(`Fill in the 13th Month for ${targets.length} employee${targets.length===1?'':'s'} in ${isFinal ? 'the FINAL payday (everyone\'s remaining balance)' : 'this payday\'s batch'} (${fmtDate(run.payDate)})?${hasExisting ? "\n\nThis will OVERWRITE 13th Month amounts already typed in for them." : ''}`)) return;
+  if(!confirm(`Fill in the 13th Month for ${targets.length} employee${targets.length===1?'':'s'} in ${isFinal ? 'the FINAL payday (everyone\'s remaining balance)' : (isBalanceDay ? 'this payday\'s batch PLUS the remaining balance of earlier batches (not those scheduled for a later payday)' : 'this payday\'s batch')} (${fmtDate(run.payDate)})?${hasExisting ? "\n\nThis will OVERWRITE 13th Month amounts already typed in for them." : ''}`)) return;
   // Anyone in this run who is NOT in this payday's batch but still has a 13th Month amount sitting
   // there (e.g. left over from an earlier Apply, before they were moved to another batch) would
   // otherwise keep showing as "paid" in the report and on their payslip.
@@ -4671,9 +4687,23 @@ function autoAssignThirteenthBatches(){
   markDirty();
   const c = document.getElementById('content'); if(c) renderReports(c);
 }
+function updThirteenthBalanceDate(val){
+  const plan = getThirteenthPlan(); plan.balanceDate = val || '';
+  state.settings.thirteenthPlan = plan; markDirty();
+  const c = document.getElementById('content'); if(c) renderReports(c);
+}
+// 13th Month already given to someone OUTSIDE the payroll runs (e.g. sent by GCash / bank): counts as "paid so far".
+function updThirteenthManual(empId, val){
+  const plan = getThirteenthPlan();
+  plan.manualPaid = { ...(plan.manualPaid||{}) };
+  const v = Math.round(num(val)*100)/100;
+  if(v > 0) plan.manualPaid[empId] = v; else delete plan.manualPaid[empId];
+  state.settings.thirteenthPlan = plan; markDirty();
+  render13thTable();
+}
 function updThirteenthPlan(field, val){
   const plan = getThirteenthPlan();
-  if(field==='year'){ plan.year = Number(val); plan.firstPayDate = `${plan.year}-10-19`; }
+  if(field==='year'){ plan.year = Number(val); plan.firstPayDate = `${plan.year}-10-19`; plan.balanceDate = ''; }
   else if(field==='installments') plan.installments = Number(val);
   else if(field==='firstPayDate' && val) plan.firstPayDate = val;
   state.settings.thirteenthPlan = plan;
@@ -4707,6 +4737,7 @@ function render13thMonthReport(root){
       <label style="font-size:12px;">Year <select onchange="updThirteenthPlan('year',this.value)">${yearOpts.map(y=>`<option value="${y}" ${y===plan.year?'selected':''}>${y}</option>`).join('')}</select></label>
       <label style="font-size:12px;">First payday <input type="date" value="${plan.firstPayDate}" onchange="updThirteenthPlan('firstPayDate',this.value)"></label>
       <label style="font-size:12px;"># of paydays <input type="number" min="1" max="12" step="1" value="${plan.installments}" style="width:60px;" onchange="updThirteenthPlan('installments',this.value)"></label>
+      <label style="font-size:12px;" title="On this payday, the remaining balance of everyone paid on an EARLIER batch (and anyone not in a batch) is paid too. Someone whose batch is a later payday is skipped.">Pay balance of earlier batches on <select onchange="updThirteenthBalanceDate(this.value)">${sched.map((d,i)=>`<option value="${d}" ${((plan.balanceDate||sched[sched.length-1])===d)?'selected':''}>${fmtDate(d)}${i===sched.length-1?' (final)':''}</option>`).join('')}</select></label>
       <button class="btn" onclick="autoAssignThirteenthBatches()" title="Splits employees evenly across the paydays, alphabetically — then adjust any one in the Batch column">Auto-Assign Batches</button>
       <button class="btn" onclick="export13thMonthCSV()" title="Downloads what the current filter is showing">⬇ Download Excel</button>
       <button class="btn" onclick="printReport()">🖨 Download PDF</button></div>
@@ -4723,6 +4754,7 @@ function render13thMonthReport(root){
         <option value="inactive" ${thirteenthFilter.status==='inactive'?'selected':''}>Inactive</option></select></label>
       <span class="muted" id="th_count" style="font-size:12px;"></span>
     </div>
+    <div class="muted" id="th_found" style="font-size:12px;margin-bottom:8px;"></div>
     <div class="table-wrap" id="thirteenthWrap"></div>
     <div class="muted" id="th_excluded" style="font-size:11.5px;margin-top:8px;"></div>
   </div></div>`;
@@ -4734,12 +4766,30 @@ function render13thTable(){
   const all = computeThirteenthRows(plan.year);
   const rows = thirteenthFilteredRows();
   const sum = f => rows.reduce((a,r)=>a+f(r),0);
-  wrap.innerHTML = `<table><thead><tr><th>Employee</th><th>Batch (Payday)</th>${months.map(m=>`<th class="num">${m.label}</th>`).join('')}<th class="num">Total</th><th class="num">13th Month (÷12)</th><th class="num" title="Total of the 13th Month amounts currently filled in on payroll runs (Sep–Dec pay dates) — not just planned">Paid So Far</th><th class="num">Balance</th></tr></thead><tbody>
-  ${rows.map(r=>`<tr><td>${esc(displayNameLFM(r.emp))}${r.emp.active===false?' <span class="muted">(inactive)</span>':''}${r.emp.thirteenthStart?` <span class="muted" style="font-size:10.5px;" title="13th Month counts only runs starting on/after this date">(from ${fmtDate(r.emp.thirteenthStart)})</span>`:''}</td><td><select onchange="updThirteenthBatch('${r.empId}',this.value)"><option value="">— not assigned —</option>${sched.map((d,i)=>`<option value="${d}" ${plan.batches[r.empId]===d?'selected':''}>${fmtDate(d)}${i===sched.length-1?' (balance for all)':''}</option>`).join('')}</select></td>${months.map(m=>`<td class="num">${r.perMonth[m.key] ? peso(r.perMonth[m.key]) : '—'}</td>`).join('')}<td class="num">${peso(r.total)}</td><td class="num" style="font-weight:600;">${peso(r.thirteenth)}</td><td class="num">${peso(r.given)}</td><td class="num">${peso(r.balance)}</td></tr>`).join('')}
-  </tbody><tfoot><tr style="font-weight:700;background:#fafbfc;"><td>TOTAL</td><td></td>${months.map(m=>`<td class="num">${peso(sum(r=>r.perMonth[m.key]))}</td>`).join('')}<td class="num">${peso(sum(r=>r.total))}</td><td class="num">${peso(sum(r=>r.thirteenth))}</td><td class="num">${peso(sum(r=>r.given))}</td><td class="num">${peso(sum(r=>r.balance))}</td></tr></tfoot></table>
+  const keepScroll = [wrap.scrollTop, wrap.scrollLeft];
+  // Every payday that actually has 13th Month typed into its payroll run (Sep–Dec), plus the planned ones, so what was
+  // already given on each payday is visible instead of one lump "Paid So Far".
+  const paidDates = [...new Set([...sched, ...all.flatMap(r=>Object.keys(r.byPayday))])].sort();
+  wrap.innerHTML = `<table><thead><tr><th>Employee</th><th>Batch (Payday)</th>${months.map(m=>`<th class="num">${m.label}</th>`).join('')}<th class="num">Total</th><th class="num">13th Month (÷12)</th>${paidDates.map(d=>`<th class="num" title="13th Month typed into the payroll run with this Pay Date">Paid ${fmtDate(d)}</th>`).join('')}<th class="num" title="13th Month you already gave OUTSIDE the payroll runs (e.g. sent by GCash/bank) — type it here so it counts as paid">Paid outside payroll (₱)</th><th class="num" title="Total of the 13th Month amounts filled in on payroll runs (Sep–Dec pay dates) plus anything typed in 'Paid outside payroll'">Paid So Far</th><th class="num">Balance</th></tr></thead><tbody>
+  ${rows.map(r=>`<tr><td>${esc(displayNameLFM(r.emp))}${r.emp.active===false?' <span class="muted">(inactive)</span>':''}${r.emp.thirteenthStart?` <span class="muted" style="font-size:10.5px;" title="13th Month counts only runs starting on/after this date">(from ${fmtDate(r.emp.thirteenthStart)})</span>`:''}</td><td><select onchange="updThirteenthBatch('${r.empId}',this.value)"><option value="">— not assigned —</option>${sched.map((d,i)=>`<option value="${d}" ${plan.batches[r.empId]===d?'selected':''}>${fmtDate(d)}${i===sched.length-1?' (balance for all)':(d===(plan.balanceDate||sched[sched.length-1])?' (+ balance of earlier batches)':'')}</option>`).join('')}</select></td>${months.map(m=>`<td class="num">${r.perMonth[m.key] ? peso(r.perMonth[m.key]) : '—'}</td>`).join('')}<td class="num">${peso(r.total)}</td><td class="num" style="font-weight:600;">${peso(r.thirteenth)}</td>${paidDates.map(d=>`<td class="num">${r.byPayday[d] ? peso(r.byPayday[d]) : '—'}</td>`).join('')}<td class="num"><input type="number" step="0.01" min="0" value="${r.manual||''}" placeholder="0" style="width:90px;text-align:right;" onchange="updThirteenthManual('${r.empId}',this.value)"></td><td class="num">${peso(r.given)}</td><td class="num">${peso(r.balance)}</td></tr>`).join('')}
+  </tbody><tfoot><tr style="font-weight:700;background:#fafbfc;"><td>TOTAL</td><td></td>${months.map(m=>`<td class="num">${peso(sum(r=>r.perMonth[m.key]))}</td>`).join('')}<td class="num">${peso(sum(r=>r.total))}</td><td class="num">${peso(sum(r=>r.thirteenth))}</td>${paidDates.map(d=>`<td class="num">${peso(sum(r=>r.byPayday[d]||0))}</td>`).join('')}<td class="num">${peso(sum(r=>r.manual||0))}</td><td class="num">${peso(sum(r=>r.given))}</td><td class="num">${peso(sum(r=>r.balance))}</td></tr></tfoot></table>
   ${rows.length===0?'<div class="empty-state">No employees match this filter (or no basic salary in this December–November window).</div>':''}`;
+  wrap.scrollTop = keepScroll[0]; wrap.scrollLeft = keepScroll[1];
   const cnt = document.getElementById('th_count');
   if(cnt) cnt.textContent = `Showing ${rows.length} of ${all.length}`;
+  const fnd = document.getElementById('th_found');
+  if(fnd){
+    const byDate = {}; all.forEach(r=>Object.keys(r.byPayday).forEach(d=>{ const o = byDate[d] || (byDate[d]={n:0,amt:0}); o.n++; o.amt += r.byPayday[d]; }));
+    const dates = Object.keys(byDate).sort();
+    // 13th-Month-looking amounts typed in "Adjustment" instead of the 13th Month column are NOT counted — point them out.
+    const adj = [];
+    state.runs.forEach(r=>{ const pd = String(r.payDate||''); if(pd < `${plan.year}-09-01` || pd > `${plan.year}-12-31`) return;
+      r.entries.forEach(en=>{ if(num(en.adjustment)>0 && /13/.test(String(en.adjustmentNote||'')) ){ const e = empById(en.employeeId); adj.push(`${e?displayNameLFM(e):'?'} (${fmtDate(pd)}, ${peso(en.adjustment)})`); } }); });
+    fnd.innerHTML = (dates.length
+      ? `<b>13th Month found in payroll runs:</b> ${dates.map(d=>`${fmtDate(d)} — ${byDate[d].n} employee${byDate[d].n===1?'':'s'}, ${peso(byDate[d].amt)}`).join(' · ')}`
+      : `<b>No 13th Month amount found in any payroll run dated Sep–Dec ${plan.year}.</b> The report only counts what is in the <b>13th Month</b> column of a run (or typed under "Paid outside payroll"). If you already paid some batches, open that run and fill in the 13th Month column, or enter the amounts here.`)
+      + (adj.length ? `<br><span style="color:#b45309;">Not counted — typed in Adjustment with a "13th" note instead of the 13th Month column: ${adj.join(' · ')}</span>` : '');
+  }
   const ex = document.getElementById('th_excluded');
   if(ex){
     const skipped = sortByName(state.employees).filter(e=>isThirteenthExempt(e) && state.runs.some(r=>r.entries.some(x=>x.employeeId===e.id)));
@@ -4749,8 +4799,8 @@ function render13thTable(){
 function export13thMonthCSV(){
   const plan = getThirteenthPlan(), months = thirteenthMonths(plan.year), rows = thirteenthFilteredRows();
   exportRowsToCSV(`13th_Month_${plan.year}.csv`,
-    ['Employee', 'Batch (Payday)', ...months.map(m=>m.label), 'Total', '13th Month (÷12)', 'Paid So Far', 'Balance'],
-    rows.map(r=>[displayNameLFM(r.emp), plan.batches[r.empId]||'', ...months.map(m=>r.perMonth[m.key].toFixed(2)), r.total.toFixed(2), r.thirteenth.toFixed(2), r.given.toFixed(2), r.balance.toFixed(2)]));
+    ['Employee', 'Batch (Payday)', ...months.map(m=>m.label), 'Total', '13th Month (÷12)', 'Paid In Runs', 'Paid Outside Payroll', 'Paid So Far', 'Balance'],
+    rows.map(r=>[displayNameLFM(r.emp), plan.batches[r.empId]||'', ...months.map(m=>r.perMonth[m.key].toFixed(2)), r.total.toFixed(2), r.thirteenth.toFixed(2), r.givenRuns.toFixed(2), r.manual.toFixed(2), r.given.toFixed(2), r.balance.toFixed(2)]));
 }
 
 /* ===================== REPORTS ===================== */
